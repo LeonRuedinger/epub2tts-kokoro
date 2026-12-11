@@ -1,0 +1,551 @@
+import argparse
+import os
+import torch
+from ebooklib import epub
+import shutil
+import tempfile
+from pathlib import Path
+
+from epub2tts_kokoro.epub2tts_kokoro import (
+    ensure_punkt,
+    export,
+    get_book,
+    generate_metadata,
+    make_m4b,
+    add_cover,
+    conditional_sentence_case,
+    process_large_text,
+    append_silence,
+)
+
+from epub2tts_kokoro.qwen_backend import QwenBackend
+
+
+REFERENCE_DIR = "/data/reference"
+
+VOICE_REFERENCES = {
+    "female": {
+        "audio": os.path.join(REFERENCE_DIR, "narrator_female.wav"),
+        "text": os.path.join(REFERENCE_DIR, "narrator_female.txt"),
+    },
+    "male": {
+        "audio": os.path.join(REFERENCE_DIR, "narrator_male.wav"),
+        "text": os.path.join(REFERENCE_DIR, "narrator_male.txt"),
+    },
+}
+
+def qwen_read(paragraph, filename, backend):
+    """
+    Generate a complete paragraph with Qwen whenever possible.
+
+    Only unusually long paragraphs are split, and only at sentence
+    boundaries. We do not split normal text at commas or arbitrary
+    character counts.
+    """
+    import re
+    import numpy as np
+    import soundfile as sf
+
+    paragraph = conditional_sentence_case(paragraph.strip())
+
+    if not paragraph:
+        raise ValueError("Empty paragraph.")
+
+    # Keep normal paragraphs completely intact.
+    MAX_CHUNK_CHARS = 3500
+
+    if len(paragraph) <= MAX_CHUNK_CHARS:
+        chunks = [paragraph]
+    else:
+        # Keep sentence punctuation and split only between sentences.
+        sentences = re.split(
+            r'(?<=[.!?…])\s+',
+            paragraph
+        )
+
+        chunks = []
+        current = ""
+
+        for sentence in sentences:
+            sentence = sentence.strip()
+            if not sentence:
+                continue
+
+            candidate = (
+                sentence
+                if not current
+                else f"{current} {sentence}"
+            )
+
+            if len(candidate) <= MAX_CHUNK_CHARS:
+                current = candidate
+            else:
+                if current:
+                    chunks.append(current)
+
+                # Do NOT split a very long sentence at commas.
+                current = sentence
+
+        if current:
+            chunks.append(current)
+
+    temp_files = []
+
+    try:
+        for index, chunk in enumerate(chunks, start=1):
+            temp_filename = f"_qwen_chunk_{index}.wav"
+
+            print(
+                f"Qwen chunk {index}/{len(chunks)} "
+                f"({len(chunk)} chars)"
+            )
+
+            backend.synthesize(
+                chunk,
+                temp_filename,
+            )
+
+            temp_files.append(temp_filename)
+
+        if not temp_files:
+            raise RuntimeError("Qwen generated no audio.")
+
+        audio_segments = []
+        sample_rate = None
+
+        for temp_filename in temp_files:
+            audio, sr = sf.read(
+                temp_filename,
+                dtype="float32",
+            )
+
+            if sample_rate is None:
+                sample_rate = sr
+            elif sr != sample_rate:
+                raise RuntimeError(
+                    f"Sample rate mismatch: {sr} != {sample_rate}"
+                )
+
+            if audio.ndim > 1:
+                audio = np.mean(audio, axis=1)
+
+            audio_segments.append(audio)
+
+        final_audio = np.concatenate(audio_segments)
+
+        sf.write(
+            filename,
+            final_audio,
+            sample_rate,
+            subtype="PCM_16",
+        )
+
+    finally:
+        for temp_filename in temp_files:
+            try:
+                os.remove(temp_filename)
+            except FileNotFoundError:
+                pass
+
+def read_book_qwen(
+    book_contents,
+    paragraphpause,
+    notitles,
+    backend,
+    voice,
+):
+    """
+    Generate audiobook with voice-specific resume checkpoints.
+
+    Each voice gets its own cache directory so switching between
+    male and female voices never reuses audio from the other voice.
+    """
+
+    from tqdm import tqdm
+    from pydub import AudioSegment
+
+    # ----------------------------------------------------------
+    # Voice-specific resume directory
+    # ----------------------------------------------------------
+    resume_dir = os.path.join(os.getcwd(), f".resume_{voice}")
+    os.makedirs(resume_dir, exist_ok=True)
+
+    print(f"Resume directory: {resume_dir}")
+
+    segments = []
+
+    for chapter_index, chapter in enumerate(
+        book_contents,
+        start=1,
+    ):
+        print("\n")
+        print("=" * 70)
+        print(f"CHAPTER {chapter_index}: {chapter['title']}")
+        print("=" * 70)
+
+        # ----------------------------------------------------------
+        # Voice-specific chapter checkpoint
+        # ----------------------------------------------------------
+        partname = os.path.join(
+            resume_dir,
+            f"part{chapter_index}.flac",
+        )
+
+        # ----------------------------------------------------------
+        # Resume: complete chapter already exists
+        # ----------------------------------------------------------
+        if os.path.isfile(partname):
+            print(
+                f"{partname} exists, skipping entire chapter."
+            )
+            segments.append(partname)
+            continue
+
+        files = []
+
+        chapter_title = chapter["title"]
+
+        if not chapter_title:
+            chapter_title = "blank"
+            chapter["title"] = chapter_title
+
+        # ----------------------------------------------------------
+        # Chapter title
+        # ----------------------------------------------------------
+        if chapter_title != "Title" and not notitles:
+            title_temp = os.path.join(
+                resume_dir,
+                "title.flac",
+            )
+
+            if os.path.isfile(title_temp):
+                print("title.flac exists, reusing it.")
+            else:
+                wav_filename = os.path.join(
+                    resume_dir,
+                    "title_temp.wav",
+                )
+
+                qwen_read(
+                    chapter_title + ".",
+                    wav_filename,
+                    backend,
+                )
+
+                append_silence(
+                    wav_filename,
+                    paragraphpause,
+                )
+
+                audio = AudioSegment.from_file(
+                    wav_filename
+                )
+
+                audio.export(
+                    title_temp,
+                    format="flac",
+                )
+
+                os.remove(wav_filename)
+
+            files.append(title_temp)
+
+        # ----------------------------------------------------------
+        # Paragraphs
+        # ----------------------------------------------------------
+        for paragraph_index, paragraph in enumerate(
+            tqdm(
+                chapter["paragraphs"],
+                desc="Generating paragraphs",
+                unit="pg",
+            )
+        ):
+            paragraph_filename = os.path.join(
+                resume_dir,
+                f"pgraphs{paragraph_index}.flac",
+            )
+
+            # ------------------------------------------------------
+            # Resume: paragraph already exists
+            # ------------------------------------------------------
+            if os.path.isfile(paragraph_filename):
+                print(
+                    f"{paragraph_filename} exists, "
+                    "skipping paragraph."
+                )
+            else:
+                wav_filename = os.path.join(
+                    resume_dir,
+                    "paragraph_temp.wav",
+                )
+
+                qwen_read(
+                    paragraph,
+                    wav_filename,
+                    backend,
+                )
+
+                append_silence(
+                    wav_filename,
+                    paragraphpause,
+                )
+
+                audio = AudioSegment.from_file(
+                    wav_filename
+                )
+
+                audio.export(
+                    paragraph_filename,
+                    format="flac",
+                )
+
+                os.remove(wav_filename)
+
+            files.append(paragraph_filename)
+
+        if not files:
+            print(
+                "Chapter contained no audio."
+            )
+            continue
+
+        # ----------------------------------------------------------
+        # Final chapter pause
+        # ----------------------------------------------------------
+        append_silence(
+            files[-1],
+            2000,
+        )
+
+        # ----------------------------------------------------------
+        # Combine chapter
+        # ----------------------------------------------------------
+        combined = AudioSegment.empty()
+
+        for filename in files:
+            combined += AudioSegment.from_file(
+                filename
+            )
+
+        combined.export(
+            partname,
+            format="flac",
+        )
+
+        # ----------------------------------------------------------
+        # Completed chapter = resume checkpoint
+        # ----------------------------------------------------------
+        for filename in files:
+            try:
+                os.remove(filename)
+            except FileNotFoundError:
+                pass
+
+        segments.append(partname)
+
+        print(
+            f"Finished chapter {chapter_index}: "
+            f"{partname}"
+        )
+
+    return segments
+
+def main():
+    # --------------------------------------------------------------
+    # Check for GPU
+    # --------------------------------------------------------------
+    if torch.cuda.is_available():
+        print("Nvidia GPU available. Setting as default device.")
+        torch.set_default_device("cuda")
+    elif torch.xpu.is_available():
+        print("Intel XPU (GPU) available. Setting as default device.")
+        torch.set_default_device("xpu")
+    elif torch.backends.mps.is_available():
+        print("Apple MPS GPU available. Setting as default device.")
+        torch.set_default_device("mps")
+    elif torch.backends.rocm.is_available():
+        print("AMD ROCm GPU available. Setting as default device.")
+        torch.set_default_device("rocm")
+    elif torch.is_vulkan_available():
+        print("Vulkan GPU available. Setting as default device.")
+        torch.set_default_device("vulkan")
+    else:
+        print("No GPU available. Using CPU.")
+        torch.set_default_device("cpu")
+
+    # --------------------------------------------------------------
+    # Command-line arguments
+    # --------------------------------------------------------------
+    parser = argparse.ArgumentParser(
+        prog="epub2tts-qwen",
+        description="Convert EPUB/TXT books to audiobooks using Qwen3-TTS",
+    )
+
+    parser.add_argument(
+        "sourcefile",
+        type=str,
+        help="The EPUB or text file to process",
+    )
+
+    parser.add_argument(
+        "--voice",
+        choices=["female", "male"],
+        default="female",
+        help="Reference voice to use"
+    )
+
+    parser.add_argument(
+        "--paragraphpause",
+        type=int,
+        default=600,
+        help="Pause after paragraphs in milliseconds (default: 600)",
+    )
+
+    parser.add_argument(
+        "--notitles",
+        action="store_true",
+        help="Do not read chapter titles",
+    )
+
+    parser.add_argument(
+        "--speaker",
+        type=str,
+        default="qwen",
+        help="Name used in output filename (default: qwen)",
+    )
+
+    args = parser.parse_args()
+
+    print(args)
+    
+
+    voice = VOICE_REFERENCES[args.voice]
+
+    reference_audio = voice["audio"]
+    reference_text = voice["text"]
+
+    sourcefile = os.path.abspath(args.sourcefile)
+
+    if not os.path.isfile(sourcefile):
+        raise FileNotFoundError(
+            f"Source file not found: {sourcefile}"
+        )
+
+    # --------------------------------------------------------------
+    # NLTK sentence tokenizer
+    # --------------------------------------------------------------
+    ensure_punkt()
+
+    # --------------------------------------------------------------
+    # EPUB -> TXT
+    # --------------------------------------------------------------
+    #
+    # Preserve the existing epub2tts framework:
+    # EPUB is exported to TXT first, then the TXT structure is loaded.
+    #
+    # --------------------------------------------------------------
+    if sourcefile.lower().endswith(".epub"):
+        print(f"Reading EPUB: {sourcefile}")
+
+        book = epub.read_epub(sourcefile)
+
+        export(
+            book,
+            sourcefile,
+        )
+
+        sourcefile = sourcefile[:-5] + ".txt"
+
+        print(f"EPUB exported to: {sourcefile}")
+
+    # --------------------------------------------------------------
+    # Load book structure
+    # --------------------------------------------------------------
+    (
+        book_contents,
+        book_title,
+        book_author,
+        chapter_titles,
+    ) = get_book(sourcefile)
+
+    print()
+    print(f"Title:    {book_title}")
+    print(f"Author:   {book_author}")
+    print(f"Chapters: {len(book_contents)}")
+    print()
+
+    # --------------------------------------------------------------
+    # Load Qwen ONCE
+    # --------------------------------------------------------------
+    #
+    # The Qwen model and reusable voice-clone prompt are kept alive
+    # for the entire audiobook generation.
+    #
+    # Intermediate files remain in the current working directory,
+    # preserving epub2tts' native resume behavior.
+    #
+    # --------------------------------------------------------------
+    backend = QwenBackend(
+        reference_audio=reference_audio,
+        reference_text=reference_text,
+    )
+
+    # --------------------------------------------------------------
+    # Generate audiobook chapters
+    # --------------------------------------------------------------
+    files = read_book_qwen(
+        book_contents,
+        args.paragraphpause,
+        args.notitles,
+        backend,
+        args.voice
+    )
+
+    if not files:
+        raise RuntimeError(
+            "No audio chapters were generated."
+        )
+
+    # --------------------------------------------------------------
+    # Generate M4B metadata
+    # --------------------------------------------------------------
+    generate_metadata(
+        files,
+        book_author,
+        book_title,
+        chapter_titles,
+    )
+
+    # --------------------------------------------------------------
+    # Build M4B
+    # --------------------------------------------------------------
+    m4bfilename = make_m4b(
+        files,
+        sourcefile,
+        args.speaker,
+    )
+
+    # --------------------------------------------------------------
+    # Add EPUB cover
+    # --------------------------------------------------------------
+    cover_path = sourcefile[:-4] + ".png"
+
+    if os.path.isfile(cover_path):
+        add_cover(
+            cover_path,
+            m4bfilename,
+        )
+    else:
+        print(
+            f"No cover found at {cover_path}"
+        )
+
+    print()
+    print("=" * 70)
+    print("AUDIOBOOK COMPLETE")
+    print("=" * 70)
+    print(f"Output: {m4bfilename}")
+
+
+if __name__ == "__main__":
+    main()

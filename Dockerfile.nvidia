@@ -15,8 +15,10 @@ WORKDIR /opt/app
 COPY requirements.txt .
 
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
-
+    pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir --force-reinstall --no-deps \
+    "git+https://github.com/hexgrad/misaki.git@refs/pull/97/head"
+ 
 RUN python -c "import nltk; nltk.download('punkt', quiet=True, download_dir='/opt/nltk_data'); nltk.download('punkt_tab', quiet=True, download_dir='/opt/nltk_data')"
 ENV NLTK_DATA=/opt/nltk_data
 

@@ -18,7 +18,7 @@ if command -v nvidia-smi &> /dev/null; then
     echo "Nvidia GPU detected."
     TARGET="nvidia"
     DOCKERFILE="Dockerfile.nvidia"
-    IMAGE_NAME="epub2tts-kokoro-nvidia"
+    IMAGE_NAME="epub2tts-kokoro-nvidia-german"
     RUN_FLAGS="--gpus all"
 elif grep -q "Strix" /proc/cpuinfo || (lspci 2>/dev/null | grep -q "Strix"); then
     echo "AMD Strix detected."
@@ -51,9 +51,11 @@ $RUNTIME build -f $DOCKERFILE -t $IMAGE_NAME .
 
 echo "Running $IMAGE_NAME..."
 # Ensure cache directory exists
-mkdir -p "$HOME/.cache/kokoro_hf_cache"
+mkdir -p "/mnt/e/Audiobooks/KokoroModelCache"
+mkdir -p "/mnt/e/Audiobooks/Books"
 
 $RUNTIME run --rm -it $RUN_FLAGS \
-    -v "$(pwd):/data" \
-    -v "$HOME/.cache/kokoro_hf_cache:/root/.cache/huggingface" \
+    -v "/mnt/e/Audiobooks/Books:/data" \
+    -v "/mnt/e/Audiobooks/KokoroModelCache/.cache/kokoro_hf_cache:/root/.cache/huggingface" \
+    -v "$HOME/kikiri-german-test/model:/models/kikiri-martin:ro" \
     $IMAGE_NAME "$@"

@@ -11,7 +11,11 @@ import subprocess
 import torch
 import warnings
 from tqdm import tqdm
-from kokoro import KPipeline
+
+GERMAN_MODEL_DIR = os.environ.get("KIKIRI_GERMAN_MODEL", "/models/kikiri-martin")
+GERMAN_MODEL = os.path.join(GERMAN_MODEL_DIR, "kikiri_german_martin_ep10.pth")
+GERMAN_CONFIG = os.path.join(GERMAN_MODEL_DIR, "config.json")
+GERMAN_VOICE = os.path.join(GERMAN_MODEL_DIR, "voices", "martin.pt")
 
 from bs4 import BeautifulSoup
 import ebooklib
@@ -158,7 +162,11 @@ def get_epub_cover(epub_path):
 
 def export(book, sourcefile):
     book_contents = []
-    cover_image = get_epub_cover(sourcefile)
+    try:
+        cover_image = get_epub_cover(sourcefile)
+    except:
+        cover_image = None
+        print("Could not extract cover image. Continuing without.")
     image_path = None
 
     if cover_image is not None:
@@ -361,22 +369,51 @@ def kokoro_read(paragraph, speaker, filename, pipeline, speed):
     final_audio = np.concatenate(audio_segments)
     soundfile.write(filename, final_audio, 24000)
 
+def cosyvoice_read(paragraph, filename, backend):
+    paragraph = conditional_sentence_case(paragraph.strip())
+    backend.synthesize(paragraph, filename)
+    audio, sample_rate = soundfile.read(filename)
+
+    if not os.path.isfile(filename) or os.path.getsize(filename) == 0:
+        raise RuntimeError("CosyVoice produced no audio.")
+
 def read_book(book_contents, speaker, paragraphpause, speed, notitles):
     current_device_name = torch.get_default_device() if torch.get_default_device() else 'cpu'
     current_device = torch.device(current_device_name)
     print(f"Attempting to use device: {current_device}")
-
-    pipeline = KPipeline(lang_code=speaker[0])
-
-    # Explicitly move the model to the current default device (e.g., 'xpu')
-    if hasattr(pipeline, 'model') and pipeline.model is not None:
-        try:
-            pipeline.model.to(current_device)
-            print(f"Kokoro model explicitly moved to {current_device}")
-        except Exception as e:
-            print(f"Error moving Kokoro model to {current_device}: {e}")
+    if speaker == "thorsten":
+        from cosyvoice_backend import CosyVoiceBackend
+        tts_backend = CosyVoiceBackend()
+        print("CosyVoice Thorsten backend loaded.")
+    elif speaker == "d_martin":
+        from kokoro import KPipeline, KModel
+        print("Loading German Martin model...")
+        german_model = KModel(
+            repo_id="hexgrad/Kokoro-82M",
+            config=GERMAN_CONFIG,
+            model=GERMAN_MODEL
+        ).to(current_device).eval()
+        pipeline = KPipeline(lang_code="d", model=german_model)
+        pipeline_voice = torch.load(
+        GERMAN_VOICE,
+        map_location="cpu",
+        weights_only=True
+        )
+        print("German Martin model loaded.")
     else:
-        print("Warning: KPipeline does not have a 'model' attribute or model is None.")
+        pipeline = KPipeline(lang_code=speaker[0])
+        pipeline_voice = speaker
+    
+    # Explicitly move the model to the current default device (e.g., 'xpu')
+    if speaker!="thorsten":
+        if hasattr(pipeline, 'model') and pipeline.model is not None:
+            try:
+                pipeline.model.to(current_device)
+                print(f"Kokoro model explicitly moved to {current_device}")
+            except Exception as e:
+                print(f"Error moving Kokoro model to {current_device}: {e}")
+        else:
+            print("Warning: KPipeline does not have a 'model' attribute or model is None.")
 
     segments = []
     for i, chapter in enumerate(book_contents, start=1):
@@ -395,7 +432,10 @@ def read_book(book_contents, speaker, paragraphpause, speed, notitles):
             if chapter["title"] != "Title" and notitles != True:
                 title_temp = "title.flac"
                 if not os.path.isfile(title_temp):
-                    kokoro_read(chapter['title'] + ".", speaker, "title_temp.wav", pipeline, speed)
+                    if speaker == "thorsten":
+                        cosyvoice_read(chapter['title'] + ".", "title_temp.wav", tts_backend)
+                    else:
+                        kokoro_read(chapter['title'] + ".", pipeline_voice, "title_temp.wav", pipeline, speed)
                     append_silence("title_temp.wav", paragraphpause)
                     # Convert to flac
                     audio = AudioSegment.from_file("title_temp.wav")
@@ -412,7 +452,10 @@ def read_book(book_contents, speaker, paragraphpause, speed, notitles):
                 else:
                     #sentences = sent_tokenize(paragraph)
                     filenames = ["sntnc1.wav"]
-                    kokoro_read(paragraph, speaker, "sntnc1.wav", pipeline, speed)                    
+                    if speaker == "thorsten":
+                        cosyvoice_read(paragraph, "sntnc1.wav", tts_backend)
+                    else:
+                        kokoro_read(paragraph, pipeline_voice, "sntnc1.wav", pipeline, speed)                    
                     append_silence("sntnc1.wav", paragraphpause)
                     # combine sentences in paragraph
                     sorted_files = sorted(filenames, key=sort_key)

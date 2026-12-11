@@ -1,6 +1,6 @@
 beautifulsoup4
 ebooklib
-kokoro>=0.9.4
+kokoro @ git+https://github.com/hexgrad/kokoro.git@refs/pull/317/head
 lxml
 mutagen
 nltk
